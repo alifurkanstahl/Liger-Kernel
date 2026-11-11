@@ -178,6 +178,8 @@ def test_qwen4_exp_auto_liger_loads_composite_config_text_model(monkeypatch, tmp
     assert model.forward.__func__ is lce_forward
     assert modeling_qwen4_exp.apply_rotary_pos_emb.__wrapped__ is native_rope
     assert isinstance(model.model.layers[0].attn_hyper_connection.hc_norm, LigerRMSNormForQwen4Exp)
+    # The composite config's own type dispatches to the same applier, which also handles
+    # Qwen4ExpForConditionalGeneration instances.
     assert MODEL_TYPE_TO_APPLY_LIGER_FN["qwen4_exp"] is apply_liger_kernel_to_qwen4_exp
 
 
@@ -1289,12 +1291,13 @@ def test_qwen4_exp_multimodal_rope_and_text_stack(dtype, modality, instance, mon
         return shared(q, k, cos, sin)
 
     monkeypatch.setattr(integration, "liger_rotary_pos_emb_vision", record)
+    # Fused CE skips the logits compared below; it is covered by test_qwen4_exp_conditional_generation_lce_matches_native
     if instance:
         candidate = copy.deepcopy(native)
         candidate.zero_grad(set_to_none=True)
-        _apply_liger_kernel_to_instance(candidate)
+        _apply_liger_kernel_to_instance(candidate, fused_linear_cross_entropy=False)
     else:
-        _apply_liger_kernel("qwen4_exp")
+        _apply_liger_kernel("qwen4_exp", fused_linear_cross_entropy=False)
         candidate = modeling_qwen4_exp.Qwen4ExpForConditionalGeneration(config).cuda().to(dtype)
         candidate.load_state_dict(native.state_dict())
     assert candidate.forward.__func__ is native.forward.__func__
@@ -1380,3 +1383,77 @@ def test_qwen4_exp_vision_rope_flag_and_cpu_fallback(entry_point, monkeypatch, q
     phase = torch.randn(4, 8).repeat(1, 2)
     cos, sin = phase.cos(), phase.sin()
     torch.testing.assert_close(patched(q, k, cos, sin), native(q, k, cos, sin), atol=0, rtol=0)
+
+
+def _tiny_conditional_generation_pair(dtype=torch.float32):
+    """A tiny native Qwen4ExpForConditionalGeneration and a copy running the fused-CE forward."""
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpConfig
+    from transformers.models.qwen4_exp.configuration_qwen4_exp import Qwen4ExpVisionConfig
+    from transformers.models.qwen4_exp.modeling_qwen4_exp import Qwen4ExpForConditionalGeneration
+
+    from liger_kernel.transformers.model.qwen4_exp import lce_forward_conditional_generation
+
+    text_config = _tiny_config()
+    vision_config = Qwen4ExpVisionConfig(
+        depth=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_heads=2,
+        out_hidden_size=text_config.hidden_size,
+        num_position_embeddings=16,
+    )
+    config = Qwen4ExpConfig(text_config=text_config.to_dict(), vision_config=vision_config.to_dict())
+    reference = Qwen4ExpForConditionalGeneration(config).to(device, dtype)
+    candidate = copy.deepcopy(reference)
+    candidate.forward = MethodType(lce_forward_conditional_generation, candidate)
+    return reference, candidate
+
+
+@requires_nvidia
+@pytest.mark.parametrize(
+    "dtype, atol, rtol",
+    [
+        (torch.float32, 1e-5, 1e-5),
+        pytest.param(
+            torch.bfloat16,
+            1e-2,
+            1e-2,
+            marks=pytest.mark.skipif(not supports_bfloat16(), reason="bfloat16 not supported on this GPU"),
+        ),
+    ],
+    ids=["fp32", "bf16"],
+)
+def test_qwen4_exp_conditional_generation_lce_matches_native(dtype, atol, rtol):
+    torch.manual_seed(29)
+    reference, candidate = _tiny_conditional_generation_pair(dtype)
+    text_config = reference.config.text_config
+
+    input_ids = torch.randint(0, text_config.vocab_size, (2, 24), device=device)
+    labels = input_ids.clone()
+    labels[:, :5] = -100
+
+    # Training: the fused path computes the loss without materializing logits
+    reference.train()
+    candidate.train()
+    expected = reference(input_ids=input_ids, labels=labels, use_cache=False)
+    actual = candidate(input_ids=input_ids, labels=labels, use_cache=False)
+    assert actual.logits is None
+    assert (actual.rope_deltas is None) == (expected.rope_deltas is None)
+    assert_verbose_allclose(actual.loss, expected.loss, atol=atol, rtol=rtol)
+    expected.loss.backward()
+    actual.loss.backward()
+    for (name, expected_param), actual_param in zip(reference.named_parameters(), candidate.parameters()):
+        if expected_param.grad is None:
+            assert actual_param.grad is None, name
+            continue
+        assert_verbose_allclose(actual_param.grad, expected_param.grad, atol=atol, rtol=rtol)
+
+    # Evaluation: logits are materialized and match the native forward exactly
+    reference.eval()
+    candidate.eval()
+    with torch.no_grad():
+        expected = reference(input_ids=input_ids, labels=labels, use_cache=False)
+        actual = candidate(input_ids=input_ids, labels=labels, use_cache=False)
+    assert_verbose_allclose(actual.logits, expected.logits, atol=0.0, rtol=0.0)
+    assert_verbose_allclose(actual.loss, expected.loss, atol=0.0, rtol=0.0)
+
