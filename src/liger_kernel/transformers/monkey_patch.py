@@ -3243,8 +3243,8 @@ def apply_liger_kernel_to_qwen4_exp(
             Whether to apply Liger's fused linear cross entropy loss. Default is True.
             `cross_entropy` and `fused_linear_cross_entropy` cannot both be True.
             If `fused_linear_cross_entropy` is True, the logits will not be materialized but more memory efficient.
-            This option applies only to ``Qwen4ExpForCausalLM`` and is ignored for ``Qwen4ExpTextModel``,
-            which has no LM head, and multimodal models.
+            This option applies to ``Qwen4ExpForCausalLM`` and ``Qwen4ExpForConditionalGeneration`` and is
+            ignored for ``Qwen4ExpTextModel`` and ``Qwen4ExpModel``, which have no LM head.
         rms_norm (bool): Whether to apply Liger's RMSNorm. Default is True.
         swiglu (bool): Whether to enable guarded Liger SwiGLU MLP / fused MoE experts. SiLU/Swish
             uses Liger, while unsupported activations remain native. Explicit non-eager Hugging Face
@@ -3287,6 +3287,9 @@ def apply_liger_kernel_to_qwen4_exp(
 
     from liger_kernel.ops.utils import is_hip
     from liger_kernel.transformers.model.qwen4_exp import lce_forward as qwen4_exp_lce_forward
+    from liger_kernel.transformers.model.qwen4_exp import (
+        lce_forward_conditional_generation as qwen4_exp_conditional_generation_lce_forward,
+    )
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_rope
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_text_hyper_connection_classes
     from liger_kernel.transformers.qwen4_exp import patch_qwen4_exp_text_module_for_hyper_connection
@@ -3368,8 +3371,11 @@ def apply_liger_kernel_to_qwen4_exp(
         if model is not None:
             if isinstance(model, Qwen4ExpForCausalLM):
                 _bind_forward_to_module(model, qwen4_exp_lce_forward)
+            elif isinstance(model, Qwen4ExpForConditionalGeneration):
+                _bind_forward_to_module(model, qwen4_exp_conditional_generation_lce_forward)
         else:
             modeling_qwen4_exp.Qwen4ExpForCausalLM.forward = qwen4_exp_lce_forward
+            modeling_qwen4_exp.Qwen4ExpForConditionalGeneration.forward = qwen4_exp_conditional_generation_lce_forward
 
     if model is not None:
         # The model instance already exists, so we need to additionally patch the
