@@ -1457,3 +1457,80 @@ def test_qwen4_exp_conditional_generation_lce_matches_native(dtype, atol, rtol):
     assert_verbose_allclose(actual.logits, expected.logits, atol=0.0, rtol=0.0)
     assert_verbose_allclose(actual.loss, expected.loss, atol=0.0, rtol=0.0)
 
+
+@requires_nvidia
+@pytest.mark.parametrize(
+    "mode,keep,skip_logits",
+    [
+        ("head-only", 0, None),
+        ("frozen-head", 2, True),
+        ("no-grad", 2, True),
+        ("train", 2, True),
+        ("train", 2, False),
+        ("train", [1, 3], True),
+        ("train", [], True),
+    ],
+)
+def test_qwen4_exp_conditional_generation_lce_edge_cases(mode, keep, skip_logits, monkeypatch):
+    torch.manual_seed(29)
+    reference, candidate = _tiny_conditional_generation_pair()
+    reference.train()
+    candidate.train()
+    if mode == "head-only":
+        for model in (reference, candidate):
+            model.model.requires_grad_(False)
+    elif mode == "frozen-head":
+        for model in (reference, candidate):
+            model.lm_head.requires_grad_(False)
+
+    input_ids = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]], device=device)
+    empty = keep == []
+    keep = input_ids.new_tensor(keep) if isinstance(keep, list) else keep
+    with torch.set_grad_enabled(mode != "no-grad"):
+        if mode == "head-only":
+            expected = reference(input_ids=input_ids, labels=input_ids, use_cache=False).loss
+            actual = candidate(input_ids=input_ids, labels=input_ids, use_cache=False)
+        else:
+            shift_labels = torch.tensor([[12, 13, 14, -100], [22, 23, 24, -100]], device=device)
+            # A column slice, so the fused path must handle non-contiguous targets
+            shift_labels = shift_labels[:, :0] if empty else shift_labels[:, -2:]
+            assert empty or not shift_labels.is_contiguous()
+            logits = reference(input_ids=input_ids, logits_to_keep=keep, use_cache=False).logits
+            expected = torch.nn.functional.cross_entropy(
+                logits.float().flatten(0, 1), shift_labels.reshape(-1), ignore_index=-100
+            )
+            actual = candidate(
+                input_ids=input_ids,
+                labels=torch.zeros_like(input_ids),
+                shift_labels=shift_labels,
+                logits_to_keep=keep,
+                skip_logits=skip_logits,
+                use_cache=False,
+            )
+    fused = bool(skip_logits) and not empty and mode != "head-only"
+    assert (actual.logits is None) == fused
+    torch.testing.assert_close(actual.loss, expected, atol=2e-4, rtol=2e-4, equal_nan=empty)
+    if mode == "no-grad":
+        assert not actual.loss.requires_grad
+        return
+
+    expected.backward()
+    actual.loss.backward()
+    if mode == "head-only":
+        assert torch.count_nonzero(candidate.lm_head.weight.grad)
+    tol = 0 if empty else 2e-4
+    for (name, ref), (other_name, got) in zip(reference.named_parameters(), candidate.named_parameters(), strict=True):
+        assert name == other_name
+        assert (got.grad is None) == (ref.grad is None), name
+        if ref.grad is not None:
+            torch.testing.assert_close(got.grad, ref.grad, atol=tol, rtol=tol, msg=name)
+
+    if fused and isinstance(keep, int) and keep == 2:
+        # Invalid target counts must be rejected before reaching the shared kernel
+        from liger_kernel.transformers.model import qwen4_exp
+
+        monkeypatch.setattr(qwen4_exp, "LigerForCausalLMLoss", lambda **kw: pytest.fail("invalid targets reached FLCE"))
+        with pytest.raises(ValueError, match="number of loss targets"):
+            candidate(
+                input_ids=input_ids, shift_labels=input_ids, logits_to_keep=keep, skip_logits=True, use_cache=False
+            )

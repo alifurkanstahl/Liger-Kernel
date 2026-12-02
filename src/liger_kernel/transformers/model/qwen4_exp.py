@@ -174,6 +174,8 @@ def lce_forward_conditional_generation(
     from liger_kernel.transformers.model.output_classes import LigerQwen4ExpCausalLMOutputWithPast
 
     shift_labels = kwargs.pop("shift_labels", None)
+    if shift_labels is not None:
+        shift_labels = shift_labels.contiguous()
     if skip_logits and labels is None and shift_labels is None:
         raise ValueError("skip_logits is True, but labels and shift_labels are None")
 
@@ -212,9 +214,19 @@ def lce_forward_conditional_generation(
     if skip_logits is None:
         skip_logits = self.training and (labels is not None or shift_labels is not None)
 
-    if skip_logits and _can_use_fused_lce_lm_head(self.lm_head, kept_hidden_states):
+    # Shared FLCE currently skips dWeight when its input does not require gradients.
+    # Preserve head-only fine-tuning by using the native loss in that case.
+    if (
+        skip_logits
+        and kept_hidden_states.numel()
+        and _can_use_fused_lce_lm_head(self.lm_head, kept_hidden_states)
+        and not (torch.is_grad_enabled() and self.lm_head.weight.requires_grad and not kept_hidden_states.requires_grad)
+    ):
+        targets = labels if shift_labels is None else shift_labels
+        if targets.numel() != kept_hidden_states.numel() // kept_hidden_states.shape[-1]:
+            raise ValueError("The number of loss targets must match the selected logits")
         result = LigerForCausalLMLoss(
-            hidden_states=kept_hidden_states,
+            hidden_states=kept_hidden_states.contiguous(),
             lm_head_weight=self.lm_head.weight,
             labels=labels,
             shift_labels=shift_labels,
